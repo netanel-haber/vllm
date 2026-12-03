@@ -315,7 +315,7 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major == 10
+        return capability.major in (9, 10)
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -588,18 +588,22 @@ class SdsaAttentionImpl(AttentionImpl):
             "sdsa_core_workspace", (_CORE_WORKSPACE_BYTES,), torch.uint8, zero_init=True
         )
         # Zeroed once; the kernel leaves its split-KV semaphores zeroed.
-        if self.counter_bytes is None:
-            from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
+        counters = None
+        if self.decode_core == "token":
+            if self.counter_bytes is None:
+                from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
-            self.counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
-                _CORE_MAX_ROWS, self.num_heads, num_compute_units(query.device.index)
+                self.counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+                    _CORE_MAX_ROWS,
+                    self.num_heads,
+                    num_compute_units(query.device.index),
+                )
+            counters = manager.get_persistent(
+                ("sdsa_core_counters", self.num_heads),
+                (self.counter_bytes,),
+                torch.uint8,
+                zero_init=True,
             )
-        counters = manager.get_persistent(
-            ("sdsa_core_counters", self.num_heads),
-            (self.counter_bytes,),
-            torch.uint8,
-            zero_init=True,
-        )
         # The kernel reads a K and a V slot list per request; ours are one list
         # per token, repeated for each of its requests.
         max_tokens, top_k = self.topk_indices_buffer.shape
@@ -690,25 +694,27 @@ class SdsaAttentionImpl(AttentionImpl):
             bmm1_scale *= 6.0
             bmm2_scale *= 6.0
 
-        def flash(q, out, page_table, lengths, **kwargs) -> None:
+        def flash(
+            q, out, page_table, lengths, k=key_cache, v=value_cache, v_scale=1.0, **kw
+        ) -> None:
             # A 0-dim scale expands to stride 0 everywhere; for one row PyTorch
             # calls that contiguous, so FA4 passes it on and CuTe rejects the 0
             # last stride.
             v_descale = (
-                layer._v_scale.reshape(1, 1).expand(len(lengths), 1)
+                (layer._v_scale * v_scale).reshape(1, 1).expand(len(lengths), 1)
                 if self.fp8_kv
                 else None
             )
             _flash_attn_fwd(
                 q,
-                key_cache,
-                value_cache,
+                k,
+                v,
                 page_table=page_table,
                 seqused_k=lengths,
                 softmax_scale=bmm1_scale,
                 v_descale=v_descale,
                 out=out,
-                **kwargs,
+                **kw,
             )
 
         def per_token(core, tokens, slots, lengths) -> None:
@@ -738,12 +744,23 @@ class SdsaAttentionImpl(AttentionImpl):
             )
 
         def converted_attention(tokens, tables, lengths, launch_rows) -> None:
-            """trtllm-gen token-sparse attention of `tokens` (len(lengths)
-            requests, `split` per token) over the converted FP8 K/V rows, in
-            launches of launch_rows requests (0: one launch)."""
+            """Attention of `tokens` over the converted FP8 K/V rows: FA4 off
+            SM10x (e.g. Hopper), or trtllm-gen token-sparse on SM10x."""
             keys, values = converted.chunk(2, dim=-1)
             q = query[tokens].reshape(len(lengths), -1, self.head_size)
             out = output[tokens].view_as(q)
+            if self.decode_core == "fa4":
+                flash(
+                    q[:, None],
+                    out[:, None],
+                    tables[:, 0],
+                    lengths,
+                    k=keys,
+                    v=values,
+                    v_scale=6.0,
+                    num_splits=0,
+                )
+                return
             step = launch_rows or len(lengths)
             for first in range(0, len(lengths), step):
                 part = slice(first, first + step)

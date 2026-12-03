@@ -34,6 +34,7 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -94,11 +95,15 @@ class SdsaConfig:
     context in [lo, hi). "auto" fuses all."""
 
     # FA4's tile holds 128 query rows; trtllm-gen's token-sparse tile 64 heads.
-    # Packed NVFP4 K/V is converted to FP8 per selected token, so only the token
-    # core reads it.
+    # Off SM10x (e.g. Hopper), trtllm-gen is unavailable so decode uses FA4.
     def decode(
         self, *, heads: int, drafts: int, kv_cache_dtype: str = "auto"
     ) -> DecodeCore:
+        sm10x = current_platform.is_device_capability_family(100)
+        if not sm10x:
+            if self.decode_core == "token":
+                raise ValueError("SDSA token decode core requires SM10x")
+            return "fa4"
         if kv_cache_dtype == "nvfp4":
             if self.decode_core not in ("auto", "token"):
                 raise ValueError("NVFP4 SDSA requires the token decode core")
@@ -126,6 +131,15 @@ class SdsaConfig:
         >>> config.prefill(heads=32, context=UNION_KEY_LIMIT + 1, rows=UNION_KEY_LIMIT)
         'token'
         """
+        sm10x = current_platform.is_device_capability_family(100)
+        if not sm10x:
+            if self.prefill_core == "token":
+                raise ValueError("SDSA token prefill core requires SM10x")
+            if self.prefill_core != "auto":
+                return self.prefill_core
+            if kv_cache_dtype == "nvfp4" or heads > 64 or context > UNION_KEY_LIMIT:
+                return "fa4"
+            return "union" if heads <= 32 and context <= 64 * rows else "fa4"
         if kv_cache_dtype == "nvfp4":
             if self.prefill_core not in ("auto", "token"):
                 raise ValueError("NVFP4 SDSA requires the token prefill core")
@@ -140,7 +154,11 @@ class SdsaConfig:
 
     def fused(self, phase: Literal["decode", "prefill"]) -> bool | tuple[int, int]:
         rule = self.decode_fused if phase == "decode" else self.prefill_fused
-        return phase == "prefill" if rule == "auto" else rule
+        if rule == "auto":
+            return phase == "prefill" and current_platform.is_device_capability_family(
+                100
+            )
+        return rule
 
 
 def get_sdsa_config(
@@ -238,10 +256,19 @@ def _top_k(
     """Write each row's exact Top-K positions (K = top.shape[1]) among its
     valid scores; a shorter row gets -1 in its last slots. Row r of a length's
     `rows_per_length` rows has lengths[length] - rows_per_length + r + 1 (the
-    MTP rows). Uses gvr_2's host entry, since top_k_varlen takes only K from
-    512 to 2048 and this also takes K = RANK. One launch, with lengths read on
-    the device, so it can be captured in a CUDA graph. gvr_2 takes its
-    threshold from its own sample of the row, so it is given no hints."""
+    MTP rows). Uses gvr_2 on SM10x and vLLM's top_k_per_row_decode off SM10x."""
+    if not current_platform.is_device_capability_family(100):
+        ops.top_k_per_row_decode(
+            scores,
+            rows_per_length,
+            lengths,
+            top,
+            scores.shape[0],
+            scores.stride(0),
+            1,
+            top.shape[1],
+        )
+        return
     from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen
 
     run_varlen(
@@ -639,6 +666,8 @@ def reserve(
         config.fused("prefill") is not True,
     )
     sample_scores, sample_top = manager.get_simultaneous(*layout)[2:4]
+    if not current_platform.is_device_capability_family(100):
+        return
     _arrivals()
     for width in range(128, sample_scores.shape[1] + 1, 128):
         for rows in range(128, panel_rows + 1, 128):

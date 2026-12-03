@@ -322,25 +322,31 @@ class SdsaAttention(nn.Module):
         # the profiling run, because the workspace manager is locked after
         # profiling and then refuses resources it has not seen. It is int32, the
         # type gvr_2 reads, because a byte buffer would be re-viewed on every call.
-        topk_workspace = manager.get_persistent(
-            "sdsa_topk_workspace",
-            (workspace_bytes() // 4,),
-            torch.int32,
-            zero_init=True,
+        sm10x = current_platform.is_device_capability_family(100)
+        topk_workspace = (
+            manager.get_persistent(
+                "sdsa_topk_workspace",
+                (workspace_bytes() // 4,),
+                torch.int32,
+                zero_init=True,
+            )
+            if sm10x
+            else self.decode_requests[:0]
         )
         attn_metadata = get_forward_context().attn_metadata
         if attn_metadata is None:
-            # The decode Top-K for every decode row count, compiled now (see
-            # reserve): one row per request, and 1 + k.
-            (rows, _), _ = self.decode_scores
-            scores, top = manager.get_simultaneous(
-                self.decode_scores, ((rows, self.sdsa_config.top_k), torch.int32)
-            )
-            for rows in {1, self.decode_rows}:
-                for count in range(1, len(scores) // rows + 1):
-                    lengths = self.decode_requests.new_zeros(count)
-                    out = top[: count * rows]
-                    _top_k(scores[: len(out)], lengths, out, topk_workspace, rows)
+            if sm10x:
+                # The decode Top-K for every decode row count, compiled now (see
+                # reserve): one row per request, and 1 + k.
+                (rows, _), _ = self.decode_scores
+                scores, top = manager.get_simultaneous(
+                    self.decode_scores, ((rows, self.sdsa_config.top_k), torch.int32)
+                )
+                for rows in {1, self.decode_rows}:
+                    for count in range(1, len(scores) // rows + 1):
+                        lengths = self.decode_requests.new_zeros(count)
+                        out = top[: count * rows]
+                        _top_k(scores[: len(out)], lengths, out, topk_workspace, rows)
             reserve(
                 len(self.decode_requests),
                 len(self.valid_counts),
