@@ -62,7 +62,6 @@ from .moe import NemotronShortcutMoE
 from .sdsa import (
     SdsaAttention,
     SdsaBuffers,
-    SdsaKVCacheGrouping,
     allocate_sdsa_buffers,
     get_sdsa_config,
 )
@@ -644,6 +643,8 @@ def check_supported(vllm_config: VllmConfig) -> None:
             "ReplaySSM is not supported: the GDP verify kernel writes one state "
             "slot per draft token"
         )
+    if vllm_config.attention_config.hisparse_config is not None:
+        reasons.append("HiSparse is not supported yet")
     num_sdsa, num_gdp = num_sdsa_and_gdp_layers(vllm_config)
     if num_sdsa and num_gdp and vllm_config.parallel_config.pipeline_parallel_size > 1:
         # The block is sized for the whole model's SDSA rows to hold its GDP
@@ -754,7 +755,7 @@ class NemotronShortcutTextModel(nn.Module):
         return self.norm(hidden_states)
 
 
-class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping):
+class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
