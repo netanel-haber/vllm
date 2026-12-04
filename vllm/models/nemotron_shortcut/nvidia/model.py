@@ -66,7 +66,11 @@ from .sdsa import (
     allocate_sdsa_buffers,
     get_sdsa_config,
 )
-from .sdsa.sdsa_cache import SDSA_LAYER_TYPES
+from .sdsa.sdsa_cache import (
+    SDSA_LAYER_TYPES,
+    num_sdsa_and_gdp_layers,
+    packed_sdsa_block_size,
+)
 
 logger = init_logger(__name__)
 
@@ -631,13 +635,28 @@ def load_nemotron_shortcut_weights(
 
 
 def check_supported(vllm_config: VllmConfig) -> None:
-    """Refuse deployments the GDP mixers cannot serve, with every reason."""
+    """Refuse deployments the GDP mixers or SDSA attention cannot serve, with
+    every reason, before the model's KV cache is planned."""
     reasons = []
     if vllm_config.cache_config.use_replayssm:
         reasons.append(
             "ReplaySSM is not supported: the GDP verify kernel writes one state "
             "slot per draft token"
         )
+    num_sdsa, num_gdp = num_sdsa_and_gdp_layers(vllm_config)
+    if num_sdsa and num_gdp and vllm_config.parallel_config.pipeline_parallel_size > 1:
+        # The block is sized for the whole model's SDSA rows to hold its GDP
+        # states (`packed_sdsa_block_size`); a stage's row holds only its own.
+        reasons.append("PP is not supported yet with block-outer SDSA + GDP rows")
+    spec_config = vllm_config.speculative_config
+    core_dtypes = (
+        vllm_config.cache_config.cache_dtype,
+        spec_config.kv_cache_dtype if spec_config is not None else None,
+    )
+    if num_sdsa and "nvfp4" in core_dtypes and vllm_config.kv_transfer_config:
+        # NVFP4 core pages hold K and V per kernel page, which a connector's
+        # per-head-slot view of the block does not describe.
+        reasons.append("NVFP4 SDSA K/V with a KV connector is not supported yet")
     if reasons:
         raise ValueError(
             "Nemotron Shortcut cannot run this configuration: " + "; ".join(reasons)
@@ -832,6 +851,19 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        # Block-outer rows of SDSA pages hold several GDP states each.
+        return packed_sdsa_block_size(
+            vllm_config, attn_page_size_1_token, mamba_page_size, alignment
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_nemotron_shortcut_weights(
