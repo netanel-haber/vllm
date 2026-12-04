@@ -3,12 +3,42 @@
 """The SDSA caches of Nemotron Shortcut: their names, and the model's SDSA
 and GDP layers that hold them and the GDP states."""
 
+from dataclasses import dataclass, fields
+from typing import Self
+
 from vllm.config import VllmConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 
 # Suffixes of an SDSA layer's cache names (SdsaAttention's prefix + suffix).
 SDSA_CORE_SUFFIX = ".core"
 SDSA_INDEXER_SUFFIX = ".indexer"
 SDSA_INDEXER_CACHE_SUFFIX = f"{SDSA_INDEXER_SUFFIX}.cache"
+
+
+class SelfAddressed:
+    """An SDSA cache written at slots that already address its kernel pages,
+    as Kimi K3's indexer cache: its metadata builder derives them from the
+    block table (`SdsaPagesMetadataBuilder`), so vLLM computes none, and may
+    split a packed block row into the 64-token pages the SDSA kernels take."""
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        return False
+
+    @classmethod
+    def from_spec(cls, spec: AttentionSpec) -> Self:
+        return cls(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
+
+
+@dataclass(frozen=True, kw_only=True)
+class SdsaCoreSpec(SelfAddressed, AttentionSpec):
+    """The SDSA core's K/V cache."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SdsaIndexerSpec(SelfAddressed, MLAAttentionSpec):
+    """The SDSA indexer's key cache."""
+
 
 # Layer types (`layer_types` in the text config) by the cache they hold.
 SDSA_LAYER_TYPES = ("full_attention", "shortcut_moe_attn")
