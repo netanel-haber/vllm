@@ -70,6 +70,7 @@ from .sdsa.sdsa_cache import (
     SDSA_LAYER_TYPES,
     num_sdsa_and_gdp_layers,
     packed_sdsa_block_size,
+    sdsa_core_cache_dtypes,
 )
 
 logger = init_logger(__name__)
@@ -648,11 +649,7 @@ def check_supported(vllm_config: VllmConfig) -> None:
         # The block is sized for the whole model's SDSA rows to hold its GDP
         # states (`packed_sdsa_block_size`); a stage's row holds only its own.
         reasons.append("PP is not supported yet with block-outer SDSA + GDP rows")
-    spec_config = vllm_config.speculative_config
-    core_dtypes = (
-        vllm_config.cache_config.cache_dtype,
-        spec_config.kv_cache_dtype if spec_config is not None else None,
-    )
+    core_dtypes = sdsa_core_cache_dtypes(vllm_config)
     if num_sdsa and "nvfp4" in core_dtypes and vllm_config.kv_transfer_config:
         # NVFP4 core pages hold K and V per kernel page, which a connector's
         # per-head-slot view of the block does not describe.

@@ -82,6 +82,15 @@ def num_sdsa_and_gdp_layers(vllm_config: VllmConfig) -> tuple[int, int]:
     return num_sdsa + num_mtp_sdsa_layers(vllm_config), num_gdp
 
 
+def sdsa_core_cache_dtypes(vllm_config: VllmConfig) -> tuple[str, ...]:
+    """The KV cache dtypes of the model's SDSA cores: the target's, then an
+    MTP head's if it has its own (`speculative_config.kv_cache_dtype`)."""
+    target = vllm_config.cache_config.cache_dtype
+    spec_config = vllm_config.speculative_config
+    draft = spec_config.kv_cache_dtype if spec_config is not None else None
+    return (target,) if draft is None or draft == target else (target, draft)
+
+
 def packed_block_size(
     num_sdsa: int,
     num_gdp: int,
@@ -185,11 +194,10 @@ def packed_sdsa_block_size(
     num_sdsa, num_gdp = num_sdsa_and_gdp_layers(vllm_config)
     if not (num_sdsa and num_gdp):
         return None
-    spec_config = vllm_config.speculative_config
-    draft_dtype = spec_config.kv_cache_dtype if spec_config is not None else None
+    core_dtypes = sdsa_core_cache_dtypes(vllm_config)
     draft_core = None
-    if draft_dtype is not None and draft_dtype != vllm_config.cache_config.cache_dtype:
-        draft_core = sdsa_core_bytes_per_token(vllm_config, draft_dtype)
+    if len(core_dtypes) > 1:
+        draft_core = sdsa_core_bytes_per_token(vllm_config, core_dtypes[1])
     return packed_block_size(
         num_sdsa,
         num_gdp,

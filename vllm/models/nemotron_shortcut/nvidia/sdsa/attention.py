@@ -546,6 +546,7 @@ class SdsaAttention(nn.Module):
                 mask=self.mask,
                 topk_workspace=topk_workspace,
                 core_table=core.block_table,
+                keep_positions=self.core.kv_cache_dtype == "nvfp4",
             )
 
     def _select_dcp(
