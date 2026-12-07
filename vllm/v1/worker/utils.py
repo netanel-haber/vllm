@@ -18,6 +18,7 @@ from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -387,26 +388,26 @@ class AttentionGroup:
         return out
 
     def map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
-        """Views a packed cache in manager blocks as kernel blocks, each laid out
-        as a cache allocated in kernel blocks lays it out."""
+        """Views a packed cache in manager blocks as kernel blocks."""
         assert self.kernel_block_size is not None
         spec = self.kv_cache_spec
         kernel_rows = spec.get_num_kernel_states(self.kernel_block_size)
         if kv_cache.shape[-2] == kernel_rows:
             return kv_cache
-        kernel_blocks = kv_cache.shape[-2] // kernel_rows  # per manager block
-        # A padded page spreads its kernel blocks evenly: the page's bytes in
-        # row strides (rows of every head slot), split over its kernel blocks.
-        page_stride = (spec.page_size_bytes * kv_cache.stride(-2)) // (
-            spec.state_content_size_bytes * kernel_blocks
+        # A padded page spreads its kernel blocks evenly.
+        row_bytes = spec.num_heads * spec.state_content_size_bytes
+        page_stride = (
+            kernel_rows
+            * kv_cache.stride(-2)
+            * spec.page_size_bytes
+            // (spec.num_states * row_bytes)
         )
         # Token and pooled caches are written through manager-block slot
         # mappings unless self-addressed, so only those and compressed caches
-        # (written from their block table) can be mapped; only self-addressed
-        # ones with several head slots.
+        # (written from their block table) can be mapped.
         if (
             (spec.tokens_per_state <= 1 and spec.uses_slot_mapping)
-            or (kv_cache.shape[1] != 1 and spec.uses_slot_mapping)
+            or kv_cache.shape[1] != 1
             or kv_cache.stride(0) % page_stride
         ):
             raise ValueError(
@@ -420,34 +421,25 @@ class AttentionGroup:
         # spans the other layers' pages between blocks (never addressing them),
         # which ``view`` cannot express.
         self.kernel_block_stride = kv_cache.stride(0) // page_stride
-        num_pages = (kv_cache.shape[0] - 1) * self.kernel_block_stride + kernel_blocks
-        # A dimension between blocks and rows that spans all of a block's rows
-        # (head slots outside the rows, e.g. NVFP4's K and V) spans a kernel
-        # block's rows instead.
-        rows_span = kv_cache.shape[-2] * kv_cache.stride(-2)
-        middle = [
-            stride // kernel_blocks if stride >= rows_span else stride
-            for stride in kv_cache.stride()[1:-2]
-        ]
+        num_pages = (kv_cache.shape[0] - 1) * self.kernel_block_stride + (
+            kv_cache.shape[-2] // kernel_rows
+        )
         return kv_cache.as_strided(
             (num_pages, *kv_cache.shape[1:-2], kernel_rows, kv_cache.shape[-1]),
-            (page_stride, *middle, *kv_cache.stride()[-2:]),
+            (page_stride, *kv_cache.stride()[1:]),
         )
 
     def map_kv_cache_to_manager_blocks(
         self, kv_cache: torch.Tensor, num_blocks: int
     ) -> torch.Tensor:
-        """Views a packed cache in kernel blocks as manager blocks: block b's page
-        as one run of its rows, which is all that zeroing a new block needs.
-        The dimensions between blocks and rows become size 1, since a page
-        whose kernel blocks hold several head slots each is no grid of them."""
+        """Views a packed cache in kernel blocks as manager blocks."""
         assert self.kernel_block_stride
         spec = self.kv_cache_spec
-        # Whole rows only: a padded page need not be a multiple of the row
-        # width, and rounding up would view past the last block's page.
-        rows = spec.page_size_bytes // spec.state_content_size_bytes
+        rows = cdiv(
+            spec.page_size_bytes, spec.num_heads * spec.state_content_size_bytes
+        )
         return kv_cache.as_strided(
-            (num_blocks, *[1] * (kv_cache.ndim - 3), rows, kv_cache.shape[-1]),
+            (num_blocks, *kv_cache.shape[1:-2], rows, kv_cache.shape[-1]),
             (kv_cache.stride(0) * self.kernel_block_stride, *kv_cache.stride()[1:]),
         )
 

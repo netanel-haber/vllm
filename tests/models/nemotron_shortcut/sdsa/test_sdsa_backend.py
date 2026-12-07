@@ -562,8 +562,9 @@ def _block_outer_nvfp4_pages(num_pages: int) -> tuple[torch.Tensor, torch.Tensor
     num_blocks = -(-num_pages // 4) + 1
     row = 3 * spec.page_size_bytes  # other layers' pages between blocks
     rows = torch.zeros(num_blocks, row, device="cuda", dtype=torch.uint8)
-    manager = rows[:, : spec.page_size_bytes].view(num_blocks, 2, block, 144)
+    manager = rows[:, : spec.page_size_bytes].view(num_blocks, 1, block, 288)
     pages = group.map_kv_cache_to_kernel_blocks(manager)
+    pages = pages.view(len(pages), 2, PAGE, -1)
     # The request's blocks 1, 0, 2, ...: not in pool order.
     blocks = torch.arange(num_blocks, device="cuda")
     blocks[:2] = blocks[:2].flip(0)

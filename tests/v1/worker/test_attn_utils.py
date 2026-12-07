@@ -33,7 +33,6 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
-from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import SdsaCoreSpec
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -1281,11 +1280,7 @@ _VLLM_CONFIG = SimpleNamespace(
 
 
 def _packed_group(
-    tokens_per_state,
-    row_bytes,
-    supported_sizes,
-    spec_cls=MLAAttentionSpec,
-    **spec_fields,
+    tokens_per_state, row_bytes, supported_sizes, spec_cls=MLAAttentionSpec
 ):
     spec = spec_cls(
         block_size=1024,
@@ -1294,7 +1289,6 @@ def _packed_group(
         dtype=torch.uint8,
         state_content_bytes=row_bytes,
         tokens_per_state=tokens_per_state,
-        **spec_fields,
     )
     backend = SimpleNamespace(
         get_builder_cls=lambda: _TableBuilder,
@@ -1429,48 +1423,6 @@ def test_packed_token_cache_without_slot_mapping_is_split():
     assert group.get_metadata_builder().kv_cache_spec.block_size == 64
     second_block = pages[table[0, 16:], 0].flatten(0, 1)
     assert torch.equal(second_block, manager[2, 0])
-
-
-def test_packed_head_slots_split_into_kernel_pages():
-    """A self-addressed packed cache of two head slots (NVFP4's K and V: `[H, N,
-    C]` pages) is split into `[H, 64, C]` kernel pages, as a cache allocated in
-    64-token blocks lays them out: a token's K and V rows sit in its kernel page,
-    64 rows apart. Its manager-block view spans the whole page."""
-    row, stride_bytes = 8, 2 * 20 * 64 * 8  # other layers' pages between blocks
-    group = _packed_group(1, row, [64], spec_cls=SdsaCoreSpec, num_head_slots=2)
-    group.create_metadata_builders(
-        _VLLM_CONFIG,
-        "cpu",
-        kernel_block_size=1024,
-        kv_cache_group=_kv_cache_group(group),
-    )
-    backing = torch.zeros(3 * stride_bytes, dtype=torch.uint8)
-    blocks = backing.view(3, stride_bytes)
-    manager = blocks[:, : 2 * 1024 * row].view(3, 2, 1024, row)
-    pages = map_kv_caches_to_kernel_blocks({"layer.0": manager}, [group])["layer.0"]
-
-    kernel_page = 2 * 64 * row
-    assert group.kernel_block_stride == 20
-    assert pages.stride() == (kernel_page, 64 * row, row, 1)
-    metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
-    metadata.block_table_tensor = torch.tensor([[2, 0]], dtype=torch.int32)
-    table = group.build_metadata(metadata)
-    positions = (0, 63, 64, 700, 1023, 1024, 2047)
-    for token, position in enumerate(positions, start=1):
-        page = int(table[0, position // 64])
-        pages[page, 0, position % 64] = token  # K
-        pages[page, 1, position % 64] = 100 + token  # V
-    for token, position in enumerate(positions, start=1):
-        block, offset = [2, 0][position // 1024], position % 1024
-        start = offset // 64 * kernel_page + offset % 64 * row
-        assert (blocks[block, start : start + row] == token).all()
-        start += 64 * row
-        assert (blocks[block, start : start + row] == 100 + token).all()
-    assert int((backing != 0).sum()) == 2 * len(positions) * row
-
-    spans = group.map_kv_cache_to_manager_blocks(pages, 3)
-    assert spans.shape == (3, 1, 2048, row)
-    assert torch.equal(spans.flatten(1), blocks[:, : 2 * 1024 * row])
 
 
 def test_packed_token_cache_cannot_be_split():
