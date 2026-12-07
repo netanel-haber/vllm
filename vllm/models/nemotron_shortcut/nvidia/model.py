@@ -652,8 +652,8 @@ def check_supported(vllm_config: VllmConfig) -> None:
         reasons.append("PP is not supported yet with block-outer SDSA + GDP rows")
     core_dtypes = sdsa_core_cache_dtypes(vllm_config)
     if num_sdsa and "nvfp4" in core_dtypes and vllm_config.kv_transfer_config:
-        # NVFP4 core pages hold K and V per kernel page, which a connector's
-        # per-head-slot view of the block does not describe.
+        # vLLM sees NVFP4 core pages as 288 B token rows, but each 64-token
+        # kernel page holds the K of its tokens, then their V; untested.
         reasons.append("NVFP4 SDSA K/V with a KV connector is not supported yet")
     if reasons:
         raise ValueError(

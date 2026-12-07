@@ -903,7 +903,7 @@ class SdsaAttentionImpl(AttentionImpl):
         slot_mapping: torch.Tensor,
     ) -> None:
         # (B, 1, N, 2*D) -> ((B, N, 1, D), (B, N, 1, D)), as FlashAttention's;
-        # NVFP4 (B, 2, N, C) -> K and V head slots.
+        # NVFP4 (B, 1, N, 2*C) -> (B, 2, N, C): each kernel page's K, then its V.
         if self.nvfp4_kv:
             kv_cache = kv_cache.view(len(kv_cache), 2, PAGE, -1)
             key_cache, value_cache = kv_cache.transpose(1, 2).chunk(2, dim=-2)
@@ -1036,7 +1036,7 @@ class SdsaAttentionImpl(AttentionImpl):
 
         block_scales = None
         if self.nvfp4_kv:
-            # (B, 2, N, C): the K and V head slots, values then block scales.
+            # (B, 1, N, 2*C) -> (B, 2, N, C): K, then V, values then block scales.
             kv_cache = kv_cache.view(len(kv_cache), 2, PAGE, -1)
             key_cache, value_cache = kv_cache.chunk(2, dim=1)
             key_cache, key_scales = nvfp4_split_data_scale(key_cache)
