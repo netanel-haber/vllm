@@ -309,7 +309,7 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_modelopt_nvfp4_fused_shards_keep_their_global_scales(linear_backend):
-    # Fused shards with global scales 4x apart, and a bias that Marlin reorders
+    # Fused shards with global scales 1 and 0.3, and a bias that Marlin reorders
     # and pads (96 columns): the output matches each shard's own weights.
     from vllm.model_executor.layers.linear import MergedColumnParallelLinear
     from vllm.utils.torch_utils import set_default_torch_dtype
@@ -321,7 +321,7 @@ def test_modelopt_nvfp4_fused_shards_keep_their_global_scales(linear_backend):
         layer = MergedColumnParallelLinear(128, [64, 32], quant_config=config).cuda()
         layer.weight.random_(0, 256)
         layer.weight_scale.copy_(torch.rand(layer.weight_scale.shape))
-        layer.weight_scale_2.copy_(torch.tensor([1.0, 0.25]))
+        layer.weight_scale_2.copy_(torch.tensor([1.0, 0.3]))
         layer.bias.normal_()
         x = torch.randn(4, 128, device="cuda")
         expected = x @ layer.quant_method.dequantize_weight(layer).T + layer.bias
