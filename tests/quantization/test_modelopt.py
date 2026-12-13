@@ -35,9 +35,6 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_ALGOS,
-    WEIGHT,
-    FormatScheme,
-    KNvfp4Static,
     ModelOptFp8Config,
     ModelOptInt8Config,
     ModelOptLinearMethod,
@@ -307,26 +304,30 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
     method.kernel.process_weights_after_loading.assert_called_once_with(layer)
 
 
-def test_modelopt_nvfp4_fused_shards_keep_their_global_scales():
-    # q/k/v of widths 2, 1, 1 with global scales 2, 4, 1: the GEMM runs with 4,
-    # so apply() scales q by 1/2 and v by 1/4, then adds the bias.
-    layer = torch.nn.Module()
-    layer.logical_widths = [2, 1, 1]
-    layer.weight_scale = torch.ones(4, 1, dtype=torch.float8_e4m3fn)
-    layer.weight_scale_2 = torch.tensor([2.0, 4.0, 1.0])
-    KNvfp4Static().process(layer, WEIGHT)
-    assert layer.weight_global_scale.item() == 4.0
-    method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
-    method.fmt = FormatScheme()
-    method.kernel = Mock()
-    method.kernel.apply_weights.return_value = torch.ones(1, 4, dtype=torch.bfloat16)
-    bias = torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.bfloat16)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize("linear_backend", ["auto", "marlin"])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_modelopt_nvfp4_fused_shards_keep_their_global_scales(linear_backend):
+    # Fused shards with global scales 4x apart, and a bias that Marlin reorders
+    # and pads (96 columns): the output matches each shard's own weights.
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 
-    out = method.apply(layer, torch.empty(1, 8), bias)
-
-    expected = torch.tensor([[0.5, 0.5, 2.0, 1.25]], dtype=torch.bfloat16)
-    torch.testing.assert_close(out, expected)
-    assert method.kernel.apply_weights.call_args.kwargs["bias"] is None
+    vllm_config = VllmConfig()
+    vllm_config.kernel_config.linear_backend = linear_backend
+    config = ModelOptNvFp4Config.from_config({"quant_algo": "W4A16_NVFP4"})
+    with set_current_vllm_config(vllm_config), torch.device("cuda"):
+        layer = MergedColumnParallelLinear(
+            128, [64, 32], quant_config=config, params_dtype=torch.bfloat16
+        )
+        layer.weight.random_(0, 256)
+        layer.weight_scale.copy_(torch.rand(layer.weight_scale.shape))
+        layer.weight_scale_2.copy_(torch.tensor([1.0, 0.25]))
+        layer.bias.normal_()
+        x = torch.randn(4, 128, dtype=torch.bfloat16)
+        expected = x @ layer.quant_method.dequantize_weight(layer).T + layer.bias
+        layer.quant_method.process_weights_after_loading(layer)
+        torch.testing.assert_close(layer(x)[0], expected, atol=0.1, rtol=0.02)
 
 
 def test_modelopt_linear_algos_table_matches_resolve():
