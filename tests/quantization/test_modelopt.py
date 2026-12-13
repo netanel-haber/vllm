@@ -35,6 +35,9 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_ALGOS,
+    WEIGHT,
+    FormatScheme,
+    KNvfp4Static,
     ModelOptFp8Config,
     ModelOptInt8Config,
     ModelOptLinearMethod,
@@ -302,6 +305,28 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
     assert layer.weight.shape == (2, 3)
     assert layer.processed_weight_dims == (0, 1)
     method.kernel.process_weights_after_loading.assert_called_once_with(layer)
+
+
+def test_modelopt_nvfp4_fused_shards_keep_their_global_scales():
+    # q/k/v of widths 2, 1, 1 with global scales 2, 4, 1: the GEMM runs with 4,
+    # so apply() scales q by 1/2 and v by 1/4, then adds the bias.
+    layer = torch.nn.Module()
+    layer.logical_widths = [2, 1, 1]
+    layer.weight_scale = torch.ones(4, 1, dtype=torch.float8_e4m3fn)
+    layer.weight_scale_2 = torch.tensor([2.0, 4.0, 1.0])
+    KNvfp4Static().process(layer, WEIGHT)
+    method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
+    method.fmt = FormatScheme()
+    method.kernel = Mock()
+    method.kernel.apply_weights.return_value = torch.ones(1, 4, dtype=torch.bfloat16)
+    bias = torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.bfloat16)
+
+    out = method.apply(layer, torch.empty(1, 8), bias)
+
+    assert layer.weight_global_scale.item() == 4.0
+    assert method.kernel.apply_weights.call_args.kwargs["bias"] is None
+    expected = torch.tensor([[0.5, 0.5, 2.0, 1.25]], dtype=torch.bfloat16)
+    torch.testing.assert_close(out, expected)
 
 
 def test_modelopt_linear_algos_table_matches_resolve():

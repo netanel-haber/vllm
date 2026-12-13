@@ -2687,15 +2687,15 @@ class KNvfp4Static(QuantKeyScheme):
                 "constructing this layer, or add it to the quantization "
                 "ignore list."
             )
-        if torch.unique(layer.weight_scale_2).numel() != 1:
-            logger.warning_once(
-                "In NVFP4 linear, the global weight scale differs across "
-                "parallel layers (e.g. q_proj, k_proj, v_proj). This will "
-                "likely reduce accuracy. Consider a checkpoint with the same "
-                "global NVFP4 scale for fused weights."
-            )
         # Raw max, no reciprocation — Marlin/cutlass want ModelOpt's amax/2688.
         weight_global_scale = layer.weight_scale_2.max().to(torch.float32)
+        if torch.unique(layer.weight_scale_2).numel() != 1:
+            # Fused shards (e.g. q/k/v) with different global scales: the GEMM
+            # uses the largest, and apply() scales each shard's columns back.
+            ratio = layer.weight_scale_2 / weight_global_scale
+            widths = torch.tensor(layer.logical_widths, device=ratio.device)
+            ratio = ratio.repeat_interleave(widths)
+            refill_derived(layer, "weight_global_scale_ratio", ratio)
         replace_parameter(layer, "weight_global_scale", weight_global_scale)
         # Kernels read weight_global_scale; the loaded param keeps its data.
         retire_parameter(layer, "weight_scale_2")
@@ -3444,12 +3444,18 @@ class ModelOptLinearMethod(LinearMethodBase):
         )
 
     def apply(self, layer, x, bias=None):
-        return self.fmt.apply(
+        # Scale each fused NVFP4 shard's columns (KNvfp4Static.process), not bias.
+        ratio = getattr(layer, "weight_global_scale_ratio", None)
+        out = self.fmt.apply(
             layer,
             x,
-            bias,
+            bias if ratio is None else None,
             lambda lyr, inp, b: self.kernel.apply_weights(layer=lyr, x=inp, bias=b),
         )
+        if ratio is None:
+            return out
+        out.mul_(ratio)  # in FP32, rounded once to the output dtype
+        return out if bias is None else out.add_(bias)
 
 
 def resolve(algo: str, subcfg, prefix: str):
