@@ -2689,12 +2689,15 @@ class KNvfp4Static(QuantKeyScheme):
             )
         # Raw max, no reciprocation — Marlin/cutlass want ModelOpt's amax/2688.
         weight_global_scale = layer.weight_scale_2.max().to(torch.float32)
-        if len(layer.logical_widths) > 1:
-            # Fused shards (e.g. q/k/v) keep their own global scales: the GEMM
-            # uses the largest, apply() scales each shard's columns back, and
-            # the bias the GEMM adds is divided to cancel that. Every fused
-            # layer has the ratio, so a reload never adds or drops it.
-            ratio = layer.weight_scale_2 / weight_global_scale
+        ratio = layer.weight_scale_2 / weight_global_scale
+        # Fused shards (e.g. q/k/v) with different global scales: the GEMM uses
+        # the largest, apply() scales each shard's columns back, and the bias it
+        # adds is divided to cancel that. CUDA graphs keep the first load's choice.
+        if not hasattr(layer, "rescales_fused_shards"):
+            layer.rescales_fused_shards = bool((ratio != 1).any())
+        if (ratio != 1).any() and not layer.rescales_fused_shards:
+            raise RuntimeError("A reload made this layer's fused NVFP4 scales differ")
+        if layer.rescales_fused_shards:
             ratio = convert_to_channelwise(ratio, layer.logical_widths).view(-1)
             replace_parameter(layer, "weight_global_scale_ratio", ratio)
             if layer.bias is not None and not layer.skip_bias_add:

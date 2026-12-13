@@ -309,8 +309,7 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_modelopt_nvfp4_fused_shards_keep_their_global_scales(linear_backend):
-    # Fused shards with global scales 1 and 0.3, and a bias that Marlin reorders
-    # and pads (96 columns): the output matches each shard's own weights.
+    # Global scales 1 and 0.3; Marlin reorders and pads this 96-column bias.
     from vllm.model_executor.layers.linear import MergedColumnParallelLinear
     from vllm.utils.torch_utils import set_default_torch_dtype
 
