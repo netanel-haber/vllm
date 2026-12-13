@@ -312,19 +312,18 @@ def test_modelopt_nvfp4_fused_shards_keep_their_global_scales(linear_backend):
     # Fused shards with global scales 4x apart, and a bias that Marlin reorders
     # and pads (96 columns): the output matches each shard's own weights.
     from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+    from vllm.utils.torch_utils import set_default_torch_dtype
 
     vllm_config = VllmConfig()
     vllm_config.kernel_config.linear_backend = linear_backend
     config = ModelOptNvFp4Config.from_config({"quant_algo": "W4A16_NVFP4"})
-    with set_current_vllm_config(vllm_config), torch.device("cuda"):
-        layer = MergedColumnParallelLinear(
-            128, [64, 32], quant_config=config, params_dtype=torch.bfloat16
-        )
+    with set_current_vllm_config(vllm_config), set_default_torch_dtype(torch.bfloat16):
+        layer = MergedColumnParallelLinear(128, [64, 32], quant_config=config).cuda()
         layer.weight.random_(0, 256)
         layer.weight_scale.copy_(torch.rand(layer.weight_scale.shape))
         layer.weight_scale_2.copy_(torch.tensor([1.0, 0.25]))
         layer.bias.normal_()
-        x = torch.randn(4, 128, dtype=torch.bfloat16)
+        x = torch.randn(4, 128, device="cuda")
         expected = x @ layer.quant_method.dequantize_weight(layer).T + layer.bias
         layer.quant_method.process_weights_after_loading(layer)
         torch.testing.assert_close(layer(x)[0], expected, atol=0.1, rtol=0.02)
