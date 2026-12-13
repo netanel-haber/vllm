@@ -315,6 +315,7 @@ def test_modelopt_nvfp4_fused_shards_keep_their_global_scales():
     layer.weight_scale = torch.ones(4, 1, dtype=torch.float8_e4m3fn)
     layer.weight_scale_2 = torch.tensor([2.0, 4.0, 1.0])
     KNvfp4Static().process(layer, WEIGHT)
+    assert layer.weight_global_scale.item() == 4.0
     method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
     method.fmt = FormatScheme()
     method.kernel = Mock()
@@ -323,10 +324,9 @@ def test_modelopt_nvfp4_fused_shards_keep_their_global_scales():
 
     out = method.apply(layer, torch.empty(1, 8), bias)
 
-    assert layer.weight_global_scale.item() == 4.0
-    assert method.kernel.apply_weights.call_args.kwargs["bias"] is None
     expected = torch.tensor([[0.5, 0.5, 2.0, 1.25]], dtype=torch.bfloat16)
     torch.testing.assert_close(out, expected)
+    assert method.kernel.apply_weights.call_args.kwargs["bias"] is None
 
 
 def test_modelopt_linear_algos_table_matches_resolve():
